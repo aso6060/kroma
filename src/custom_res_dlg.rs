@@ -223,7 +223,7 @@ pub fn show_custom_res_dialog(parent: HWND, scale: f32, default_hz: u32, font: H
         let edit_hz = mk_edit(&default_hz.to_string(), 206, 38, 82, ID_EDIT_HZ);
 
         mk_label("Örnek: 1280x960, 1440x1080, 1080x1080", 16, 74, 272);
-        mk_label("AMD CVT-RB zamanlama otomatik hesaplanır.", 16, 94, 272);
+        mk_label("CVT-RB zamanlama otomatik hesaplanır.", 16, 94, 272);
 
         mk_btn("Ekle & Uygula", 16, 124, 108, ID_BTN_APPLY, true);
         mk_btn("Sadece Ekle", 130, 124, 86, ID_BTN_ADDONLY, false);

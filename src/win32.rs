@@ -125,7 +125,6 @@ pub const TPM_BOTTOMALIGN: u32 = 0x0020;
 pub const PS_SOLID: i32 = 0;
 pub const NULL_PEN: i32 = 8;
 pub const TRANSPARENT: i32 = 1;
-pub const OPAQUE: i32 = 2;
 pub const SRCCOPY: u32 = 0x00CC_0020;
 
 pub const DT_LEFT: u32 = 0x0000_0000;
@@ -152,9 +151,15 @@ pub const DM_BITSPERPEL: u32 = 0x0004_0000;
 pub const DM_PELSWIDTH: u32 = 0x0008_0000;
 pub const DM_PELSHEIGHT: u32 = 0x0010_0000;
 pub const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+pub const DM_DISPLAYFIXEDOUTPUT: u32 = 0x2000_0000;
+pub const DMDFO_DEFAULT: u32 = 0;
+pub const DMDFO_STRETCH: u32 = 1;
+pub const DMDFO_CENTER: u32 = 2;
 pub const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
 pub const DISP_CHANGE_SUCCESSFUL: i32 = 0;
 
+pub const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
+pub const DISPLAY_DEVICE_PRIMARY_DEVICE: u32 = 0x0000_0004;
 pub const MONITOR_DEFAULTTOPRIMARY: u32 = 0x0000_0001;
 
 pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
@@ -308,6 +313,27 @@ const _: () = assert!(std::mem::size_of::<DEVMODEW>() == 220);
 
 #[repr(C)]
 #[derive(Copy, Clone)]
+pub struct DISPLAY_DEVICEW {
+    pub cb: u32,
+    pub DeviceName: [u16; 32],
+    pub DeviceString: [u16; 128],
+    pub StateFlags: u32,
+    pub DeviceID: [u16; 128],
+    pub DeviceKey: [u16; 128],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct MONITORINFOEXW {
+    pub cbSize: u32,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: u32,
+    pub szDevice: [u16; 32],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
 pub struct PHYSICAL_MONITOR {
     pub hPhysicalMonitor: HANDLE,
     pub szPhysicalMonitorDescription: [u16; 128],
@@ -391,11 +417,11 @@ extern "system" {
     pub fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     pub fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
     pub fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
-    pub fn SetWindowTextW(hWnd: HWND, lpString: *const u16) -> BOOL;
     pub fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
     pub fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
     pub fn RegisterHotKey(hWnd: HWND, id: i32, fsModifiers: u32, vk: u32) -> BOOL;
     pub fn UnregisterHotKey(hWnd: HWND, id: i32) -> BOOL;
+    pub fn EnumDisplayDevicesW(lpDevice: *const u16, iDevNum: u32, lpDisplayDevice: *mut DISPLAY_DEVICEW, dwFlags: u32) -> BOOL;
     pub fn EnumDisplaySettingsExW(lpszDeviceName: *const u16, iModeNum: u32, lpDevMode: *mut DEVMODEW, dwFlags: u32) -> BOOL;
     pub fn ChangeDisplaySettingsExW(
         lpszDeviceName: *const u16,
@@ -404,6 +430,13 @@ extern "system" {
         dwflags: u32,
         lParam: *mut c_void,
     ) -> i32;
+    pub fn EnumDisplayMonitors(
+        hdc: HDC,
+        lprcClip: *const RECT,
+        lpfnEnum: unsafe extern "system" fn(HMONITOR, HDC, *mut RECT, LPARAM) -> BOOL,
+        dwData: LPARAM,
+    ) -> BOOL;
+    pub fn GetMonitorInfoW(hMonitor: HMONITOR, lpmi: *mut MONITORINFOEXW) -> BOOL;
     pub fn MonitorFromPoint(pt: POINT, dwFlags: u32) -> HMONITOR;
 }
 

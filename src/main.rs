@@ -4,12 +4,16 @@ mod adl;
 mod config;
 mod custom_res_dlg;
 mod display;
+mod engine;
+mod mag;
+mod nvapi;
 mod win32;
 
-use adl::{AdlController, ColorKind, CustomResEntry, DisplayItem};
+use adl::{ColorKind, CustomResEntry};
 use config::{is_autostart_enabled, load_config, save_config, set_autostart, AppConfig};
 use custom_res_dlg::show_custom_res_dialog;
 use display::{change_display_mode, query_display_modes, DdcBacklight, DisplayMode, DisplayModesInfo};
+use engine::{ColorState, DisplayEngine, UnifiedDisplay};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
@@ -17,7 +21,7 @@ use std::time::Instant;
 use win32::*;
 
 const CLASS_NAME: &str = "KromaRustWnd";
-const MUTEX_NAME: &str = "Local\\KromaAppV1";
+const MUTEX_NAME: &str = "Local\\KromaAppV2";
 
 const WM_TRAY: u32 = WM_USER + 1;
 const WM_SHOW_EXISTING: u32 = WM_USER + 2;
@@ -27,7 +31,8 @@ const TIMER_REVERT: usize = 1;
 const IDM_TOGGLE: usize = 1001;
 const IDM_REFRESH: usize = 1002;
 const IDM_STRETCHED: usize = 1003;
-const IDM_EXIT: usize = 1004;
+const IDM_UNIVERSAL: usize = 1004;
+const IDM_EXIT: usize = 1005;
 const IDM_PRESET_BASE: usize = 1100;
 const IDM_DISPLAY_BASE: usize = 1200;
 const IDM_PROFILE_BASE: usize = 1300;
@@ -37,7 +42,6 @@ const IDM_CUSTOM_APPLY_BASE: usize = 1700;
 const IDM_CUSTOM_DEL_BASE: usize = 1800;
 
 const HOTKEY_BASE: i32 = 100;
-
 const SAT_PRESETS: [i32; 5] = [100, 130, 155, 180, 200];
 
 const QUICK_RES: [(u32, u32, bool); 8] = [
@@ -112,7 +116,7 @@ impl SliderId {
     fn label(self) -> &'static str {
         match self {
             SliderId::Saturation => "Doygunluk (Vibrance)",
-            SliderId::Brightness => "Parlaklık (GPU)",
+            SliderId::Brightness => "Parlaklık",
             SliderId::Contrast => "Kontrast",
             SliderId::Hue => "Renk Tonu (Hue)",
             SliderId::Temperature => "Renk Sıcaklığı",
@@ -125,6 +129,7 @@ impl SliderId {
 enum HitTarget {
     None,
     DisplaySelect,
+    EngineToggle,
     Pin,
     Refresh,
     Tab(Tab),
@@ -161,12 +166,13 @@ struct Layout {
     client_w: i32,
     client_h: i32,
     display_rect: RECT,
+    engine_rect: RECT,
     pin_rect: RECT,
     refresh_rect: RECT,
     tab_bar: RECT,
     tab_rects: [RECT; 3],
     // Color tab
-    slider_rows: [(RECT, RECT); 6], // (header_rect, track_rect)
+    slider_rows: [(RECT, RECT); 6],
     sat_presets: [RECT; 5],
     reset_colors_rect: RECT,
     night_toggle_rect: RECT,
@@ -226,9 +232,9 @@ impl Fonts {
             )
         };
         Self {
-            header: mk(9.5, 600, "Segoe UI"),
-            small: mk(8.3, 600, "Segoe UI"),
-            tiny: mk(7.8, 400, "Segoe UI"),
+            header: mk(9.3, 600, "Segoe UI"),
+            small: mk(8.2, 600, "Segoe UI"),
+            tiny: mk(7.7, 400, "Segoe UI"),
             section: mk(7.8, 700, "Segoe UI"),
             big: mk(15.5, 700, "Segoe UI"),
             button: mk(8.8, 600, "Segoe UI"),
@@ -263,9 +269,8 @@ struct AppState {
     layout: Layout,
     fonts: Fonts,
     tab: Tab,
-    adl: AdlController,
-    displays: Vec<DisplayItem>,
-    selected_display: usize, // 0 = All (when >1), else 1..=len
+    engine: DisplayEngine,
+    selected_display: usize, // index into engine.displays
     modes: DisplayModesInfo,
     shown_hz: Vec<u32>,
     custom_res_list: Vec<CustomResEntry>,
@@ -292,19 +297,21 @@ impl AppState {
 
     fn compute_layout(scale: f32) -> Layout {
         let sc = |px: i32| (px as f32 * scale).round() as i32;
-        let client_w = sc(420);
+        let client_w = sc(424);
         let client_h = sc(480);
         let pad = sc(16);
         let inner_w = client_w - pad * 2;
 
-        // Top header
+        // Top header: Display name | Engine badge | Pin | Refresh
         let top_y = sc(12);
         let top_h = sc(26);
-        let refresh_w = sc(30);
-        let pin_w = sc(54);
+        let refresh_w = sc(28);
+        let pin_w = sc(48);
+        let eng_w = sc(96);
         let refresh_rect = RECT::new(client_w - pad - refresh_w, top_y, client_w - pad, top_y + top_h);
-        let pin_rect = RECT::new(refresh_rect.left - sc(6) - pin_w, top_y, refresh_rect.left - sc(6), top_y + top_h);
-        let display_rect = RECT::new(pad, top_y, pin_rect.left - sc(8), top_y + top_h);
+        let pin_rect = RECT::new(refresh_rect.left - sc(5) - pin_w, top_y, refresh_rect.left - sc(5), top_y + top_h);
+        let engine_rect = RECT::new(pin_rect.left - sc(5) - eng_w, top_y, pin_rect.left - sc(5), top_y + top_h);
+        let display_rect = RECT::new(pad, top_y, engine_rect.left - sc(6), top_y + top_h);
 
         // Tab bar
         let tab_bar = RECT::new(pad, sc(46), client_w - pad, sc(76));
@@ -319,7 +326,6 @@ impl AppState {
 
         // TAB 1: COLOR
         let mut slider_rows = [(RECT::default(), RECT::default()); 6];
-        // Row 0 (Saturation) + presets right below it
         let y0 = sc(88);
         slider_rows[0] = (
             RECT::new(pad, y0, client_w - pad, y0 + sc(18)),
@@ -336,7 +342,6 @@ impl AppState {
             sat_presets[i] = RECT::new(x, py, r, py + ph);
         }
 
-        // Remaining 5 sliders (Brightness, Contrast, Hue, Temp, DDC)
         let mut cy = py + ph + sc(12);
         let row_step = sc(45);
         for idx in 1..6 {
@@ -387,8 +392,8 @@ impl AppState {
         let scy = sc(326);
         let sch = sc(32);
         let sc_gap = sc(6);
-        let sc_w1 = sc(118);
-        let sc_w2 = sc(148);
+        let sc_w1 = sc(116);
+        let sc_w2 = sc(152);
         let gpu_scale_rect = RECT::new(pad, scy, pad + sc_w1, scy + sch);
         let stretched_rect = RECT::new(gpu_scale_rect.right + sc_gap, scy, gpu_scale_rect.right + sc_gap + sc_w2, scy + sch);
         let aspect_rect = RECT::new(stretched_rect.right + sc_gap, scy, client_w - pad, scy + sch);
@@ -396,7 +401,7 @@ impl AppState {
         let cusy = sc(388);
         let cush = sc(34);
         let cgap = sc(6);
-        let cw1 = sc(154);
+        let cw1 = sc(156);
         let cw2 = sc(122);
         let add_custom_rect = RECT::new(pad, cusy, pad + cw1, cusy + cush);
         let custom_list_rect = RECT::new(add_custom_rect.right + cgap, cusy, add_custom_rect.right + cgap + cw2, cusy + cush);
@@ -428,6 +433,7 @@ impl AppState {
             client_w,
             client_h,
             display_rect,
+            engine_rect,
             pin_rect,
             refresh_rect,
             tab_bar,
@@ -456,29 +462,21 @@ impl AppState {
         }
     }
 
-    fn has_displays(&self) -> bool {
-        !self.displays.is_empty()
-    }
-
-    fn primary_display(&self) -> Option<&DisplayItem> {
-        if self.displays.is_empty() {
-            return None;
-        }
-        if self.displays.len() == 1 || self.selected_display == 0 {
-            self.displays.first()
-        } else {
-            self.displays.get(self.selected_display - 1).or_else(|| self.displays.first())
-        }
+    fn current_display(&self) -> Option<&UnifiedDisplay> {
+        self.engine
+            .displays
+            .get(self.selected_display)
+            .or_else(|| self.engine.displays.first())
     }
 
     fn active_device_name(&self) -> String {
-        self.primary_display()
+        self.current_display()
             .map(|d| d.device_name.clone())
             .unwrap_or_default()
     }
 
     fn current_sat(&self) -> i32 {
-        self.primary_display().map(|d| d.saturation.current).unwrap_or(100)
+        self.current_display().map(|d| d.color.saturation).unwrap_or(100)
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -490,44 +488,46 @@ impl AppState {
         let dev = self.active_device_name();
         self.modes = query_display_modes(&dev);
 
-        // Pick up to 6 clean refresh rates for the current resolution (prioritizing highest rates)
-        let mut rates = self.modes.current_rates();
-        // Filter out near-duplicates like 59 if 60 exists, 119 if 120 exists
-        rates.retain(|&hz| !(hz == 59 && self.modes.current_rates().contains(&60)) && !(hz == 119 && self.modes.current_rates().contains(&120)));
+        let all_rates = self.modes.current_rates();
+        let mut rates = all_rates.clone();
+        rates.retain(|&hz| !(hz == 59 && all_rates.contains(&60)) && !(hz == 119 && all_rates.contains(&120)));
         if rates.len() > 6 {
-            let start = rates.len() - 6;
-            rates = rates[start..].to_vec();
+            rates = rates[rates.len() - 6..].to_vec();
         }
         self.shown_hz = rates;
-
-        if let Some(d) = self.primary_display().cloned() {
-            self.custom_res_list = self.adl.list_custom_resolutions(&d);
-        } else {
-            self.custom_res_list.clear();
-        }
+        self.custom_res_list = self.engine.list_custom_res(self.selected_display);
     }
 
     fn load_all(&mut self, open_ddc: bool) {
-        self.displays = self.adl.get_displays();
-        if self.selected_display > self.displays.len() {
+        let primary_modes = query_display_modes("");
+        self.engine.refresh(Some(&primary_modes));
+        if self.selected_display >= self.engine.displays.len() {
             self.selected_display = 0;
         }
         self.refresh_modes_and_custom();
+
         if open_ddc {
-            self.ddc.open_and_read();
+            let dev = self.active_device_name();
+            self.ddc.open_for_device(&dev);
             self.ddc_preview = self.ddc.current;
+            // Enrich generic display name using DDC/CI physical monitor description if available
+            if let Some(ref ddc_name) = self.ddc.monitor_name {
+                if let Some(disp) = self.engine.displays.get_mut(self.selected_display) {
+                    if disp.name.starts_with("Ekran ") {
+                        disp.name = ddc_name.clone();
+                    }
+                }
+            }
         }
 
-        if self.displays.is_empty() {
-            let msg = self
-                .adl
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "AMD Radeon ekran algılanamadı.".into());
-            self.set_status(msg, true);
-        } else {
-            self.set_status("AMD Radeon · Alta alınca sağ alt tepsiye gizlenir", false);
-        }
+        let backend_lbl = self
+            .current_display()
+            .map(|d| d.backend.short_label())
+            .unwrap_or("Evrensel DWM");
+        self.set_status(
+            format!("{} · Alta alınca sağ alt tepsiye gizlenir", backend_lbl),
+            false,
+        );
         self.update_tray_tooltip();
         self.redraw();
     }
@@ -539,7 +539,6 @@ impl AppState {
             }
             if self.config.hotkeys_enabled {
                 for i in 0..4 {
-                    // Ctrl + Alt + 1..4 (VK '1' = 0x31)
                     RegisterHotKey(
                         self.hwnd,
                         HOTKEY_BASE + i,
@@ -552,15 +551,11 @@ impl AppState {
     }
 
     fn slider_info(&self, id: SliderId) -> (bool, i32, i32, i32, i32, i32) {
-        // (enabled, cur, def, min, max, step)
         if let Some(kind) = id.color_kind() {
-            if let Some(d) = self.primary_display() {
-                let c = d.channel(kind);
-                return (c.supported, c.current, c.default, c.min, c.max, c.step.max(1));
-            }
-            return (false, 0, 0, 0, 100, 1);
+            let (min, max, def, step) = ColorState::bounds(kind);
+            let cur = self.current_display().map(|d| d.color.get(kind)).unwrap_or(def);
+            return (true, cur, def, min, max, step);
         }
-        // DDC Backlight
         (
             self.ddc.supported,
             self.ddc_preview as i32,
@@ -583,31 +578,16 @@ impl AppState {
     }
 
     fn apply_color_kind(&mut self, kind: ColorKind, value: i32) {
-        if self.displays.is_empty() {
-            return;
-        }
-        let mut ok = true;
-        if self.displays.len() > 1 && self.selected_display == 0 {
-            for d in &mut self.displays {
-                if !self.adl.set_color(d, kind, value) {
-                    ok = false;
-                }
-            }
-        } else {
-            let idx = if self.displays.len() == 1 {
-                0
-            } else {
-                self.selected_display.saturating_sub(1).min(self.displays.len() - 1)
-            };
-            if let Some(d) = self.displays.get_mut(idx) {
-                ok = self.adl.set_color(d, kind, value);
-            }
-        }
+        let ok = self.engine.set_color(self.selected_display, kind, value);
         if !ok {
-            let err = self.adl.last_error.clone().unwrap_or_else(|| "Ayarlanamadı.".into());
+            let err = self.engine.last_error.clone().unwrap_or_else(|| "Renk ayarlanamadı.".into());
             self.set_status(err, true);
         } else {
-            self.set_status("AMD Radeon · Anında uygulandı", false);
+            let lbl = self
+                .current_display()
+                .map(|d| d.backend.short_label())
+                .unwrap_or("Kroma");
+            self.set_status(format!("{} · Anında uygulandı", lbl), false);
         }
         if kind == ColorKind::Saturation {
             self.update_tray_tooltip();
@@ -624,7 +604,8 @@ impl AppState {
             let now = Instant::now();
             if force_ddc || now.duration_since(self.last_ddc_send).as_millis() >= 65 {
                 self.last_ddc_send = now;
-                if self.ddc.set_brightness(v) {
+                let dev = self.active_device_name();
+                if self.ddc.set_brightness(v, &dev) {
                     self.set_status(format!("Monitör ışığı: {}%", v), false);
                 }
             }
@@ -633,22 +614,17 @@ impl AppState {
     }
 
     fn reset_all_colors(&mut self) {
-        if self.displays.is_empty() {
-            return;
-        }
-        for d in &mut self.displays {
-            self.adl.reset_all_colors(d);
-        }
+        self.engine.reset_all_colors(self.selected_display);
         self.set_status("Tüm renk ayarları varsayılana sıfırlandı.", false);
         self.update_tray_tooltip();
         self.redraw();
     }
 
     fn toggle_night_mode(&mut self) {
-        let Some(d) = self.primary_display() else { return };
-        let is_warm = d.temperature.current <= 5200;
-        let target_temp = if is_warm { d.temperature.default } else { 4800 };
-        self.apply_color_kind(ColorKind::Temperature, target_temp);
+        let cur_temp = self.current_display().map(|d| d.color.temperature).unwrap_or(6500);
+        let is_warm = cur_temp <= 5200;
+        let target = if is_warm { 6500 } else { 4800 };
+        self.apply_color_kind(ColorKind::Temperature, target);
         self.set_status(
             if is_warm { "Gece ışığı kapatıldı (6500K)" } else { "Gece ışığı açıldı (4800K)" },
             false,
@@ -656,46 +632,50 @@ impl AppState {
         self.redraw();
     }
 
+    fn toggle_engine_mode(&mut self) {
+        let next = !self.config.force_universal_color;
+        self.config.force_universal_color = next;
+        save_config(&self.config);
+        let m = self.modes.clone();
+        self.engine.set_force_universal(next, Some(&m));
+        let lbl = self
+            .current_display()
+            .map(|d| d.backend.short_label())
+            .unwrap_or("Evrensel DWM");
+        self.set_status(
+            if next {
+                "Renk motoru: Evrensel DWM (tüm GPU'larla uyumlu)".into()
+            } else {
+                format!("Renk motoru: Otomatik ({})", lbl)
+            },
+            false,
+        );
+        self.update_tray_tooltip();
+        self.redraw();
+    }
+
     fn toggle_gpu_scaling(&mut self) {
-        let Some(cur) = self.primary_display().map(|d| d.gpu_scaling_enabled) else { return };
-        let next = !cur;
-        let mut ok = true;
-        for d in &mut self.displays {
-            if !self.adl.set_gpu_scaling(d, next) {
-                ok = false;
-            }
-        }
-        if ok {
-            self.set_status(
-                if next { "AMD GPU Ölçekleme açıldı." } else { "AMD GPU Ölçekleme kapatıldı." },
+        match self.engine.toggle_gpu_scaling(self.selected_display) {
+            Ok(on) => self.set_status(
+                if on { "GPU Ölçekleme açıldı." } else { "GPU Ölçekleme kapatıldı." },
                 false,
-            );
-        } else {
-            let e = self.adl.last_error.clone().unwrap_or_else(|| "GPU ölçekleme değiştirilemedi.".into());
-            self.set_status(e, true);
+            ),
+            Err(e) => self.set_status(e, true),
         }
         self.redraw();
     }
 
     fn set_stretched_mode(&mut self, stretched: bool) {
-        let mut ok = true;
-        for d in &mut self.displays {
-            if !self.adl.set_stretched(d, stretched) {
-                ok = false;
-            }
-        }
-        if ok {
-            self.set_status(
+        match self.engine.set_stretched(self.selected_display, stretched) {
+            Ok(()) => self.set_status(
                 if stretched {
-                    "Ölçekleme: Tam Panel (4:3 Stretched aktif)"
+                    "Ölçekleme: Tam Panel (4:3 Stretched)"
                 } else {
                     "Ölçekleme: En-Boy Oranı Korunuyor"
                 },
                 false,
-            );
-        } else {
-            let e = self.adl.last_error.clone().unwrap_or_else(|| "Ölçekleme modu değiştirilemedi.".into());
-            self.set_status(e, true);
+            ),
+            Err(e) => self.set_status(e, true),
         }
         self.redraw();
     }
@@ -709,22 +689,27 @@ impl AppState {
         });
         let target_hz = req_hz.unwrap_or(prev_mode.hz);
 
-        // If resolution doesn't exist in Windows yet, automatically register via AMD ADL!
         if !self.modes.has_resolution(width, height) {
-            if !auto_create_custom {
-                self.set_status(format!("{}x{} Windows listesinde yok.", width, height), true);
-                self.redraw();
-                return;
-            }
-            if let Some(d) = self.primary_display().cloned() {
-                if let Err(err) = self.adl.add_custom_resolution(&d, width as i32, height as i32, target_hz as i32, true) {
+            if auto_create_custom && self.engine.supports_amd_custom_res(self.selected_display) {
+                if let Err(err) = self.engine.add_custom_res(
+                    self.selected_display,
+                    width as i32,
+                    height as i32,
+                    target_hz as i32,
+                ) {
                     self.set_status(err, true);
                     self.redraw();
                     return;
                 }
                 self.refresh_modes_and_custom();
             } else {
-                self.set_status("Özel çözünürlük için AMD ekran bulunamadı.", true);
+                self.set_status(
+                    format!(
+                        "{}×{} Windows modlarında yok (GPU sürücüsünden veya CRU ile eklenebilir).",
+                        width, height
+                    ),
+                    true,
+                );
                 self.redraw();
                 return;
             }
@@ -737,12 +722,13 @@ impl AppState {
         let new_mode = DisplayMode { width, height, hz };
 
         if new_mode == prev_mode {
-            self.set_status(format!("Zaten {}x{} @ {}Hz aktif.", width, height, hz), false);
+            self.set_status(format!("Zaten {}×{} @ {}Hz aktif.", width, height, hz), false);
             self.redraw();
             return;
         }
 
-        match change_display_mode(&dev, new_mode, !confirm_safety) {
+        let stretched_opt = self.current_display().map(|d| d.stretched);
+        match change_display_mode(&dev, new_mode, stretched_opt, !confirm_safety) {
             Ok(()) => {
                 self.refresh_modes_and_custom();
                 if confirm_safety {
@@ -753,12 +739,12 @@ impl AppState {
                     });
                     unsafe { SetTimer(self.hwnd, TIMER_REVERT, 1000, ptr::null()); }
                     self.set_status(
-                        format!("{}x{} @ {}Hz uygulandı — onaylamak için 'Koru'ya tıkla.", width, height, hz),
+                        format!("{}×{} @ {}Hz uygulandı — onaylamak için 'Koru'ya tıkla.", width, height, hz),
                         false,
                     );
                 } else {
                     self.cancel_revert_timer();
-                    self.set_status(format!("{}x{} @ {}Hz uygulandı.", width, height, hz), false);
+                    self.set_status(format!("{}×{} @ {}Hz uygulandı.", width, height, hz), false);
                 }
                 self.update_tray_tooltip();
             }
@@ -776,9 +762,10 @@ impl AppState {
         if let Some(pr) = self.pending_revert.take() {
             unsafe { KillTimer(self.hwnd, TIMER_REVERT); }
             let dev = self.active_device_name();
-            let _ = change_display_mode(&dev, pr.new_mode, true);
+            let stretched = self.current_display().map(|d| d.stretched);
+            let _ = change_display_mode(&dev, pr.new_mode, stretched, true);
             self.set_status(
-                format!("{}x{} @ {}Hz kalıcı olarak kaydedildi.", pr.new_mode.width, pr.new_mode.height, pr.new_mode.hz),
+                format!("{}×{} @ {}Hz kalıcı olarak kaydedildi.", pr.new_mode.width, pr.new_mode.height, pr.new_mode.hz),
                 false,
             );
             self.redraw();
@@ -789,10 +776,10 @@ impl AppState {
         if let Some(pr) = self.pending_revert.take() {
             unsafe { KillTimer(self.hwnd, TIMER_REVERT); }
             let dev = self.active_device_name();
-            let _ = change_display_mode(&dev, pr.prev_mode, true);
+            let _ = change_display_mode(&dev, pr.prev_mode, None, true);
             self.refresh_modes_and_custom();
             self.set_status(
-                format!("Eski çözünürlüğe dönüldü ({}x{} @ {}Hz).", pr.prev_mode.width, pr.prev_mode.height, pr.prev_mode.hz),
+                format!("Eski çözünürlüğe dönüldü ({}×{} @ {}Hz).", pr.prev_mode.width, pr.prev_mode.height, pr.prev_mode.hz),
                 false,
             );
             self.update_tray_tooltip();
@@ -812,10 +799,11 @@ impl AppState {
         self.apply_color_kind(ColorKind::Temperature, p.temperature);
         if let Some(ddc_val) = p.ddc_brightness {
             self.ddc_preview = ddc_val;
-            let _ = self.ddc.set_brightness(ddc_val);
+            let dev = self.active_device_name();
+            let _ = self.ddc.set_brightness(ddc_val, &dev);
         }
         if p.apply_res {
-            self.set_stretched_mode(p.stretched);
+            let _ = self.engine.set_stretched(self.selected_display, p.stretched);
             self.switch_resolution(p.width, p.height, Some(p.hz), true, false);
         }
         self.set_status(format!("Profil uygulandı: {}", p.name), false);
@@ -827,23 +815,23 @@ impl AppState {
         if idx >= self.config.profiles.len() {
             return;
         }
-        let Some(d) = self.primary_display().cloned() else { return };
+        let Some(d) = self.current_display().cloned() else { return };
         let cur_mode = self.modes.current.unwrap_or(DisplayMode {
             width: 1920,
             height: 1080,
             hz: 60,
         });
         let p = &mut self.config.profiles[idx];
-        p.saturation = d.saturation.current;
-        p.brightness = d.brightness.current;
-        p.contrast = d.contrast.current;
-        p.hue = d.hue.current;
-        p.temperature = d.temperature.current;
+        p.saturation = d.color.saturation;
+        p.brightness = d.color.brightness;
+        p.contrast = d.color.contrast;
+        p.hue = d.color.hue;
+        p.temperature = d.color.temperature;
         p.ddc_brightness = if self.ddc.supported { Some(self.ddc_preview) } else { None };
         p.width = cur_mode.width;
         p.height = cur_mode.height;
         p.hz = cur_mode.hz;
-        p.stretched = !d.preserve_aspect;
+        p.stretched = d.stretched;
         let name = p.name.clone();
         save_config(&self.config);
         self.set_status(format!("Mevcut ayarlar '{}' profiline kaydedildi.", name), false);
@@ -881,7 +869,10 @@ impl AppState {
         if self.layout.refresh_rect.contains(x, y) {
             return HitTarget::Refresh;
         }
-        if self.displays.len() > 1 && self.layout.display_rect.contains(x, y) {
+        if self.layout.engine_rect.contains(x, y) {
+            return HitTarget::EngineToggle;
+        }
+        if self.engine.displays.len() > 1 && self.layout.display_rect.contains(x, y) {
             return HitTarget::DisplaySelect;
         }
         if self.layout.tab_rects[0].contains(x, y) {
@@ -902,18 +893,16 @@ impl AppState {
                         return HitTarget::Slider(sid);
                     }
                 }
-                if self.has_displays() {
-                    for (i, r) in self.layout.sat_presets.iter().enumerate() {
-                        if r.contains(x, y) {
-                            return HitTarget::SatPreset(i);
-                        }
+                for (i, r) in self.layout.sat_presets.iter().enumerate() {
+                    if r.contains(x, y) {
+                        return HitTarget::SatPreset(i);
                     }
-                    if self.layout.reset_colors_rect.contains(x, y) {
-                        return HitTarget::ResetColors;
-                    }
-                    if self.layout.night_toggle_rect.contains(x, y) {
-                        return HitTarget::NightToggle;
-                    }
+                }
+                if self.layout.reset_colors_rect.contains(x, y) {
+                    return HitTarget::ResetColors;
+                }
+                if self.layout.night_toggle_rect.contains(x, y) {
+                    return HitTarget::NightToggle;
                 }
             }
             Tab::Display => {
@@ -935,16 +924,18 @@ impl AppState {
                         return HitTarget::HzBtn(i);
                     }
                 }
-                if self.has_displays() {
-                    if self.layout.gpu_scale_rect.contains(x, y) {
-                        return HitTarget::GpuScaleToggle;
-                    }
-                    if self.layout.stretched_rect.contains(x, y) {
-                        return HitTarget::ModeStretched;
-                    }
-                    if self.layout.aspect_rect.contains(x, y) {
-                        return HitTarget::ModeAspect;
-                    }
+                if self.current_display().map(|d| d.gpu_scaling_supported).unwrap_or(false)
+                    && self.layout.gpu_scale_rect.contains(x, y)
+                {
+                    return HitTarget::GpuScaleToggle;
+                }
+                if self.layout.stretched_rect.contains(x, y) {
+                    return HitTarget::ModeStretched;
+                }
+                if self.layout.aspect_rect.contains(x, y) {
+                    return HitTarget::ModeAspect;
+                }
+                if self.engine.supports_amd_custom_res(self.selected_display) {
                     if self.layout.add_custom_rect.contains(x, y) {
                         return HitTarget::AddCustomRes;
                     }
@@ -986,8 +977,8 @@ impl AppState {
             .current
             .map(|m| format!("{}x{}@{}Hz", m.width, m.height, m.hz))
             .unwrap_or_default();
-        if let Some(d) = self.primary_display() {
-            format!("Kroma · Doyg {} · {} ({})", d.saturation.current, mode_s, d.name)
+        if let Some(d) = self.current_display() {
+            format!("Kroma · Doyg {} · {} ({})", d.color.saturation, mode_s, d.name)
         } else {
             "Kroma".into()
         }
@@ -1048,7 +1039,8 @@ impl AppState {
 
     fn show_from_tray(&mut self) {
         self.refresh_modes_and_custom();
-        self.ddc.open_and_read();
+        let dev = self.active_device_name();
+        self.ddc.open_for_device(&dev);
         self.ddc_preview = self.ddc.current;
         unsafe {
             ShowWindow(self.hwnd, SW_SHOW);
@@ -1096,7 +1088,7 @@ impl AppState {
             SetMenuDefaultItem(menu, IDM_TOGGLE as u32, 0);
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
-            // Submenu: Profiller
+            // Profiller
             let prof_menu = CreatePopupMenu();
             for (i, p) in self.config.profiles.iter().enumerate() {
                 let lbl = to_wide(&format!("{}  (Ctrl+Alt+{})", p.name, i + 1));
@@ -1105,24 +1097,29 @@ impl AppState {
             let prof_lbl = to_wide("Profiller");
             AppendMenuW(menu, MF_POPUP, prof_menu as usize, prof_lbl.as_ptr());
 
-            // Submenu: Doygunluk
+            // Doygunluk
             let sat_menu = CreatePopupMenu();
             let cur_sat = self.current_sat();
             for (i, &val) in SAT_PRESETS.iter().enumerate() {
-                let fl = MF_STRING | if self.has_displays() && cur_sat == val { MF_CHECKED } else { 0 };
+                let fl = MF_STRING | if cur_sat == val { MF_CHECKED } else { 0 };
                 let lbl = to_wide(&format!("{}", val));
                 AppendMenuW(sat_menu, fl, IDM_PRESET_BASE + i, lbl.as_ptr());
             }
             let sat_lbl = to_wide(&format!("Doygunluk ({})", cur_sat));
             AppendMenuW(menu, MF_POPUP, sat_menu as usize, sat_lbl.as_ptr());
 
-            // Submenu: Çözünürlük
+            // Çözünürlük
             let res_menu = CreatePopupMenu();
             let cur_m = self.modes.current;
+            let can_custom = self.engine.supports_amd_custom_res(self.selected_display);
             for (i, &(w, h, custom)) in QUICK_RES.iter().enumerate() {
                 let is_cur = cur_m.map(|m| m.width == w && m.height == h).unwrap_or(false);
+                let exists = self.modes.has_resolution(w, h);
+                if !exists && !(custom && can_custom) {
+                    continue;
+                }
                 let fl = MF_STRING | if is_cur { MF_CHECKED } else { 0 };
-                let tag = if custom && !self.modes.has_resolution(w, h) { " (Özel)" } else { "" };
+                let tag = if !exists { " (Özel)" } else { "" };
                 let lbl = to_wide(&format!("{} × {}{}", w, h, tag));
                 AppendMenuW(res_menu, fl, IDM_RES_BASE + i, lbl.as_ptr());
             }
@@ -1130,13 +1127,22 @@ impl AppState {
             AppendMenuW(menu, MF_POPUP, res_menu as usize, res_lbl.as_ptr());
 
             // Stretched toggle
-            let is_stretched = self.primary_display().map(|d| !d.preserve_aspect).unwrap_or(false);
+            let is_stretched = self.current_display().map(|d| d.stretched).unwrap_or(false);
             let str_lbl = to_wide("Tam Panel (4:3 Stretched)");
             AppendMenuW(
                 menu,
                 MF_STRING | if is_stretched { MF_CHECKED } else { 0 },
                 IDM_STRETCHED,
                 str_lbl.as_ptr(),
+            );
+
+            // Universal DWM color toggle
+            let uni_lbl = to_wide("Evrensel Renk Motoru (DWM)");
+            AppendMenuW(
+                menu,
+                MF_STRING | if self.config.force_universal_color { MF_CHECKED } else { 0 },
+                IDM_UNIVERSAL,
+                uni_lbl.as_ptr(),
             );
 
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -1163,7 +1169,7 @@ impl AppState {
     }
 
     fn show_display_menu(&self) {
-        if self.displays.len() <= 1 {
+        if self.engine.displays.len() <= 1 {
             return;
         }
         unsafe {
@@ -1171,13 +1177,10 @@ impl AppState {
             if menu.is_null() {
                 return;
             }
-            let all_txt = to_wide(&format!("Tüm Ekranlar ({})", self.displays.len()));
-            let fl = MF_STRING | if self.selected_display == 0 { MF_CHECKED } else { 0 };
-            AppendMenuW(menu, fl, IDM_DISPLAY_BASE, all_txt.as_ptr());
-            for (i, d) in self.displays.iter().enumerate() {
-                let txt = to_wide(&format!("{} (Doyg {})", d.name, d.saturation.current));
-                let f = MF_STRING | if self.selected_display == i + 1 { MF_CHECKED } else { 0 };
-                AppendMenuW(menu, f, IDM_DISPLAY_BASE + 1 + i, txt.as_ptr());
+            for (i, d) in self.engine.displays.iter().enumerate() {
+                let txt = to_wide(&format!("{}  ({})", d.name, d.backend.short_label()));
+                let f = MF_STRING | if self.selected_display == i { MF_CHECKED } else { 0 };
+                AppendMenuW(menu, f, IDM_DISPLAY_BASE + i, txt.as_ptr());
             }
             let mut pt = POINT {
                 x: self.layout.display_rect.left,
@@ -1203,7 +1206,7 @@ impl AppState {
                 for (i, c) in self.custom_res_list.iter().enumerate().take(40) {
                     let sub = CreatePopupMenu();
                     let apply = to_wide("Uygula");
-                    let del = to_wide("AMD Sürücüsünden Sil");
+                    let del = to_wide("Sürücüden Sil");
                     AppendMenuW(sub, MF_STRING, IDM_CUSTOM_APPLY_BASE + i, apply.as_ptr());
                     AppendMenuW(sub, MF_STRING, IDM_CUSTOM_DEL_BASE + i, del.as_ptr());
                     let lbl = to_wide(&format!("{} × {} @ {} Hz", c.width, c.height, c.refresh));
@@ -1270,18 +1273,18 @@ impl AppState {
         DeleteObject(bg_brush as HGDIOBJ);
         SetBkMode(mem_dc, TRANSPARENT);
 
-        // Header
-        let disp_text = if !self.has_displays() {
-            "AMD ekran bulunamadı".to_string()
-        } else if self.displays.len() == 1 {
-            format!("●  {}", self.displays[0].name)
-        } else if self.selected_display == 0 {
-            format!("●  Tüm Ekranlar ({}) ▾", self.displays.len())
+        // Header: monitor name
+        let disp_text = if let Some(d) = self.current_display() {
+            if self.engine.displays.len() > 1 {
+                format!("●  {} ▾", d.name)
+            } else {
+                format!("●  {}", d.name)
+            }
         } else {
-            format!("●  {} ▾", self.displays[self.selected_display - 1].name)
+            "●  Ana Ekran".into()
         };
 
-        if self.displays.len() > 1 {
+        if self.engine.displays.len() > 1 {
             self.draw_pill(
                 mem_dc,
                 self.layout.display_rect,
@@ -1294,12 +1297,28 @@ impl AppState {
             );
         } else {
             let of = SelectObject(mem_dc, self.fonts.header as HGDIOBJ);
-            SetTextColor(mem_dc, if self.has_displays() { COL_TEXT_SUB } else { COL_ERR });
+            SetTextColor(mem_dc, COL_TEXT_SUB);
             let mut r = self.layout.display_rect;
             let wt = to_wide(&disp_text);
             DrawTextW(mem_dc, wt.as_ptr(), -1, &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(mem_dc, of);
         }
+
+        // Engine badge pill (click to toggle Auto Hardware vs Universal DWM)
+        let eng_lbl = self
+            .current_display()
+            .map(|d| d.backend.short_label())
+            .unwrap_or("Evrensel DWM");
+        self.draw_pill(
+            mem_dc,
+            self.layout.engine_rect,
+            eng_lbl,
+            self.fonts.tiny,
+            self.config.force_universal_color,
+            self.hover == HitTarget::EngineToggle,
+            true,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
 
         self.draw_pill(
             mem_dc,
@@ -1322,7 +1341,7 @@ impl AppState {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
-        // Tab bar container
+        // Tab bar
         self.draw_box(mem_dc, self.layout.tab_bar, COL_CARD, COL_BORDER, self.s(12));
         let tabs = [(Tab::Color, "Renk"), (Tab::Display, "Ekran"), (Tab::Profiles, "Profiller")];
         for (i, (t, lbl)) in tabs.iter().enumerate() {
@@ -1345,14 +1364,12 @@ impl AppState {
             SelectObject(mem_dc, of);
         }
 
-        // Tab body
         match self.tab {
             Tab::Color => self.paint_color_tab(mem_dc),
             Tab::Display => self.paint_display_tab(mem_dc),
             Tab::Profiles => self.paint_profiles_tab(mem_dc),
         }
 
-        // Footer status
         let of = SelectObject(mem_dc, self.fonts.status as HGDIOBJ);
         SetTextColor(mem_dc, if self.status_is_error { COL_ERR } else { COL_TEXT_DIM });
         let mut sr = self.layout.status_rect;
@@ -1371,7 +1388,6 @@ impl AppState {
             let (hdr_rect, trk_rect) = self.layout.slider_rows[i];
             let (enabled, cur, def, min, max, _step) = self.slider_info(sid);
 
-            // Label & value
             let of = SelectObject(dc, self.fonts.small as HGDIOBJ);
             SetTextColor(dc, if enabled { COL_TEXT_SUB } else { COL_DISABLED_FG });
             let mut lr = hdr_rect;
@@ -1392,7 +1408,6 @@ impl AppState {
             DrawTextW(dc, wv.as_ptr(), -1, &mut vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             SelectObject(dc, of);
 
-            // Track
             let accent = match sid {
                 SliderId::Saturation => COL_ACCENT,
                 SliderId::Temperature => if cur < 6500 { rgb(245, 162, 68) } else { rgb(96, 174, 255) },
@@ -1404,24 +1419,21 @@ impl AppState {
             self.draw_slider_bar(dc, trk_rect, enabled, cur, def, min, max, accent, hovered, active_drag);
         }
 
-        // Saturation presets
         let cur_sat = self.current_sat();
-        let en = self.has_displays();
         for (i, &val) in SAT_PRESETS.iter().enumerate() {
             self.draw_pill(
                 dc,
                 self.layout.sat_presets[i],
                 &val.to_string(),
                 self.fonts.small,
-                en && cur_sat == val,
+                cur_sat == val,
                 self.hover == HitTarget::SatPreset(i),
-                en,
+                true,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         }
 
-        // Bottom actions
-        let is_warm = self.primary_display().map(|d| d.temperature.current <= 5200).unwrap_or(false);
+        let is_warm = self.current_display().map(|d| d.color.temperature <= 5200).unwrap_or(false);
         self.draw_pill(
             dc,
             self.layout.reset_colors_rect,
@@ -1429,7 +1441,7 @@ impl AppState {
             self.fonts.small,
             false,
             self.hover == HitTarget::ResetColors,
-            en,
+            true,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
         self.draw_pill(
@@ -1439,13 +1451,12 @@ impl AppState {
             self.fonts.small,
             is_warm,
             self.hover == HitTarget::NightToggle,
-            en,
+            true,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
     }
 
     unsafe fn paint_display_tab(&self, dc: HDC) {
-        // Top card: either safety revert countdown or active mode summary
         if let Some(ref pr) = self.pending_revert {
             self.draw_box(dc, self.layout.mode_card, COL_AMBER_BG, COL_AMBER, self.s(12));
             let of = SelectObject(dc, self.fonts.header as HGDIOBJ);
@@ -1509,10 +1520,11 @@ impl AppState {
             let wm = to_wide(&mode_s);
             DrawTextW(dc, wm.as_ptr(), -1, &mut mr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-            let badge = match self.primary_display() {
-                Some(d) if !d.preserve_aspect => ("Tam Panel", COL_ACCENT_LIGHT),
-                Some(_) => ("En-Boy Koru", COL_TEXT_SUB),
-                None => ("--", COL_TEXT_DIM),
+            let stretched = self.current_display().map(|d| d.stretched).unwrap_or(false);
+            let badge = if stretched {
+                ("Tam Panel", COL_ACCENT_LIGHT)
+            } else {
+                ("En-Boy Koru", COL_TEXT_SUB)
             };
             SelectObject(dc, self.fonts.small as HGDIOBJ);
             SetTextColor(dc, badge.1);
@@ -1527,12 +1539,20 @@ impl AppState {
             SelectObject(dc, of);
         }
 
-        // Section: Hızlı Çözünürlükler
-        self.draw_section_label(dc, self.s(146), "ÇÖZÜNÜRLÜK  (★ özel çözünürlük otomatik eklenir)");
+        let can_custom = self.engine.supports_amd_custom_res(self.selected_display);
+        let res_hdr = if can_custom {
+            "ÇÖZÜNÜRLÜK  (★ özel çözünürlük otomatik eklenir)"
+        } else {
+            "ÇÖZÜNÜRLÜK"
+        };
+        self.draw_section_label(dc, self.s(146), res_hdr);
+
         let cur_m = self.modes.current;
         for (i, &(w, h, is_custom)) in QUICK_RES.iter().enumerate() {
             let active = cur_m.map(|m| m.width == w && m.height == h).unwrap_or(false);
-            let star = if is_custom && !self.modes.has_resolution(w, h) { " ★" } else { "" };
+            let exists = self.modes.has_resolution(w, h);
+            let enabled = exists || (is_custom && can_custom);
+            let star = if !exists && is_custom && can_custom { " ★" } else { "" };
             let lbl = format!("{}×{}{}", w, h, star);
             self.draw_pill(
                 dc,
@@ -1541,12 +1561,11 @@ impl AppState {
                 self.fonts.small,
                 active,
                 self.hover == HitTarget::QuickRes(i),
-                true,
+                enabled,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         }
 
-        // Section: Yenileme Hızı
         self.draw_section_label(dc, self.s(248), "YENİLEME HIZI (Hz)");
         let cur_hz = cur_m.map(|m| m.hz).unwrap_or(0);
         for i in 0..6 {
@@ -1564,20 +1583,25 @@ impl AppState {
             }
         }
 
-        // Section: AMD Ölçekleme
-        self.draw_section_label(dc, self.s(308), "AMD GPU ÖLÇEKLEME");
-        let (gpu_en, stretched, has_d) = match self.primary_display() {
-            Some(d) => (d.gpu_scaling_enabled, !d.preserve_aspect, true),
+        self.draw_section_label(dc, self.s(308), "EKRAN ÖLÇEKLEME");
+        let (gpu_sup, gpu_en, stretched) = match self.current_display() {
+            Some(d) => (d.gpu_scaling_supported, d.gpu_scaling_enabled, d.stretched),
             None => (false, false, false),
         };
         self.draw_pill(
             dc,
             self.layout.gpu_scale_rect,
-            if gpu_en { "GPU Ölçek: Açık" } else { "GPU Ölçek: Kapalı" },
+            if !gpu_sup {
+                "GPU Ölçek: Oto"
+            } else if gpu_en {
+                "GPU Ölçek: Açık"
+            } else {
+                "GPU Ölçek: Kapalı"
+            },
             self.fonts.small,
-            gpu_en,
+            gpu_sup && gpu_en,
             self.hover == HitTarget::GpuScaleToggle,
-            has_d,
+            gpu_sup,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
         self.draw_pill(
@@ -1585,9 +1609,9 @@ impl AppState {
             self.layout.stretched_rect,
             "Tam Panel (4:3 Stretched)",
             self.fonts.small,
-            has_d && stretched,
+            stretched,
             self.hover == HitTarget::ModeStretched,
-            has_d,
+            true,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
         self.draw_pill(
@@ -1595,13 +1619,12 @@ impl AppState {
             self.layout.aspect_rect,
             "En-Boy Koru",
             self.fonts.small,
-            has_d && !stretched,
+            !stretched,
             self.hover == HitTarget::ModeAspect,
-            has_d,
+            true,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
-        // Section: Custom resolutions & All modes
         self.draw_section_label(dc, self.s(370), "ÖZEL ÇÖZÜNÜRLÜK & TÜM MODLAR");
         self.draw_pill(
             dc,
@@ -1610,7 +1633,7 @@ impl AppState {
             self.fonts.small,
             false,
             self.hover == HitTarget::AddCustomRes,
-            has_d,
+            can_custom,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
         self.draw_pill(
@@ -1620,7 +1643,7 @@ impl AppState {
             self.fonts.small,
             false,
             self.hover == HitTarget::CustomResList,
-            has_d,
+            can_custom,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
         self.draw_pill(
@@ -1685,7 +1708,7 @@ impl AppState {
                 self.fonts.small,
                 false,
                 self.hover == HitTarget::ProfileSave(i),
-                self.has_displays(),
+                true,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         }
@@ -1818,14 +1841,12 @@ impl AppState {
         let null_pen = GetStockObject(NULL_PEN);
         let old_p = SelectObject(dc, null_pen);
 
-        // Background track
         let bg_b = CreateSolidBrush(COL_TRACK_BG);
         let ob = SelectObject(dc, bg_b as HGDIOBJ);
         RoundRect(dc, left, top, right, bottom, track_h, track_h);
         SelectObject(dc, ob);
         DeleteObject(bg_b as HGDIOBJ);
 
-        // Default marker tick
         if def > min && def < max_safe {
             let dt = (def - min) as f32 / (max_safe - min) as f32;
             let dx = left + (dt * (right - left) as f32).round() as i32;
@@ -1840,7 +1861,6 @@ impl AppState {
         let t = (clamped - min) as f32 / (max_safe - min) as f32;
         let thumb_x = left + (t * (right - left) as f32).round() as i32;
 
-        // Filled bar
         if enabled && thumb_x > left + 1 {
             let fb = CreateSolidBrush(accent);
             let ob2 = SelectObject(dc, fb as HGDIOBJ);
@@ -1980,8 +2000,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 } else if id == IDM_REFRESH {
                     state.load_all(IsWindowVisible(hwnd) != 0);
                 } else if id == IDM_STRETCHED {
-                    let cur = state.primary_display().map(|d| !d.preserve_aspect).unwrap_or(false);
+                    let cur = state.current_display().map(|d| d.stretched).unwrap_or(false);
                     state.set_stretched_mode(!cur);
+                } else if id == IDM_UNIVERSAL {
+                    state.toggle_engine_mode();
                 } else if id == IDM_EXIT {
                     DestroyWindow(hwnd);
                 } else if (IDM_PRESET_BASE..IDM_PRESET_BASE + SAT_PRESETS.len()).contains(&id) {
@@ -1991,9 +2013,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 } else if (IDM_RES_BASE..IDM_RES_BASE + QUICK_RES.len()).contains(&id) {
                     let (w, h, custom) = QUICK_RES[id - IDM_RES_BASE];
                     state.switch_resolution(w, h, None, custom, true);
-                } else if id >= IDM_DISPLAY_BASE && id <= IDM_DISPLAY_BASE + state.displays.len() {
+                } else if id >= IDM_DISPLAY_BASE && id < IDM_DISPLAY_BASE + state.engine.displays.len() {
                     state.selected_display = id - IDM_DISPLAY_BASE;
                     state.refresh_modes_and_custom();
+                    let dev = state.active_device_name();
+                    state.ddc.open_for_device(&dev);
+                    state.ddc_preview = state.ddc.current;
                     state.update_tray_tooltip();
                     state.redraw();
                 } else if id >= IDM_ALLMODES_BASE && id < IDM_ALLMODES_BASE + state.all_modes_cache.len() {
@@ -2004,16 +2029,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.switch_resolution(c.width as u32, c.height as u32, Some(c.refresh as u32), true, true);
                 } else if id >= IDM_CUSTOM_DEL_BASE && id < IDM_CUSTOM_DEL_BASE + state.custom_res_list.len() {
                     let c = state.custom_res_list[id - IDM_CUSTOM_DEL_BASE].clone();
-                    if let Some(d) = state.primary_display().cloned() {
-                        match state.adl.delete_custom_resolution(&d, c.width, c.height, c.refresh, c.standard) {
-                            Ok(()) => {
-                                state.refresh_modes_and_custom();
-                                state.set_status(format!("{}×{}@{}Hz silindi.", c.width, c.height, c.refresh), false);
-                            }
-                            Err(e) => state.set_status(e, true),
+                    match state.engine.delete_custom_res(state.selected_display, &c) {
+                        Ok(()) => {
+                            state.refresh_modes_and_custom();
+                            state.set_status(format!("{}×{}@{}Hz silindi.", c.width, c.height, c.refresh), false);
                         }
-                        state.redraw();
+                        Err(e) => state.set_status(e, true),
                     }
+                    state.redraw();
                 }
                 return 0;
             }
@@ -2085,6 +2108,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         state.hover = state.hit_test(x, y);
                         state.redraw();
                     }
+                    HitTarget::EngineToggle => state.toggle_engine_mode(),
                     HitTarget::Pin => state.toggle_topmost(),
                     HitTarget::Refresh => state.load_all(true),
                     HitTarget::DisplaySelect => state.show_display_menu(),
@@ -2114,32 +2138,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     HitTarget::ModeStretched => state.set_stretched_mode(true),
                     HitTarget::ModeAspect => state.set_stretched_mode(false),
                     HitTarget::AddCustomRes => {
-                        let def_hz = state.modes.current.map(|m| m.hz).unwrap_or(165);
+                        let def_hz = state.modes.current.map(|m| m.hz).unwrap_or(144);
                         if let Some(res) = show_custom_res_dialog(hwnd, state.scale, def_hz, state.fonts.header) {
-                            if let Some(d) = state.primary_display().cloned() {
-                                match state.adl.add_custom_resolution(&d, res.width, res.height, res.hz, true) {
-                                    Ok(()) => {
-                                        state.refresh_modes_and_custom();
-                                        if res.apply_now {
-                                            state.switch_resolution(
-                                                res.width as u32,
-                                                res.height as u32,
-                                                Some(res.hz as u32),
-                                                true,
-                                                true,
-                                            );
-                                        } else {
-                                            state.set_status(
-                                                format!("Özel çözünürlük eklendi: {}×{} @ {}Hz", res.width, res.height, res.hz),
-                                                false,
-                                            );
-                                            state.redraw();
-                                        }
-                                    }
-                                    Err(e) => {
-                                        state.set_status(e, true);
+                            match state.engine.add_custom_res(state.selected_display, res.width, res.height, res.hz) {
+                                Ok(()) => {
+                                    state.refresh_modes_and_custom();
+                                    if res.apply_now {
+                                        state.switch_resolution(
+                                            res.width as u32,
+                                            res.height as u32,
+                                            Some(res.hz as u32),
+                                            true,
+                                            true,
+                                        );
+                                    } else {
+                                        state.set_status(
+                                            format!("Özel çözünürlük eklendi: {}×{} @ {}Hz", res.width, res.height, res.hz),
+                                            false,
+                                        );
                                         state.redraw();
                                     }
+                                }
+                                Err(e) => {
+                                    state.set_status(e, true);
+                                    state.redraw();
                                 }
                             }
                         }
@@ -2241,7 +2263,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
 
             WM_CLOSE => {
-                // If an unconfirmed resolution change is pending, undo safely before exit
                 if state.pending_revert.is_some() {
                     state.undo_resolution();
                 }
@@ -2363,6 +2384,7 @@ fn main() {
         let fonts = Fonts::create(scale);
         let cfg = load_config();
         let autostart = is_autostart_enabled();
+        let force_uni = cfg.force_universal_color;
 
         let mut state = Box::new(AppState {
             hwnd,
@@ -2372,8 +2394,7 @@ fn main() {
             layout,
             fonts,
             tab: Tab::Color,
-            adl: AdlController::new(),
-            displays: Vec::new(),
+            engine: DisplayEngine::new(force_uni),
             selected_display: 0,
             modes: DisplayModesInfo::default(),
             shown_hz: Vec::new(),

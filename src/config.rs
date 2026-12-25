@@ -22,6 +22,7 @@ pub struct Profile {
 #[derive(Clone)]
 pub struct AppConfig {
     pub hotkeys_enabled: bool,
+    pub force_universal_color: bool,
     pub profiles: [Profile; 4],
 }
 
@@ -29,6 +30,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             hotkeys_enabled: true,
+            force_universal_color: false,
             profiles: [
                 Profile {
                     name: "Masaüstü (Normal)".into(),
@@ -140,8 +142,12 @@ pub fn load_config() -> AppConfig {
                 "stretched" => p.stretched = v == "1" || v.eq_ignore_ascii_case("true"),
                 _ => {}
             }
-        } else if k == "hotkeys" {
-            cfg.hotkeys_enabled = v == "1" || v.eq_ignore_ascii_case("true");
+        } else {
+            match k {
+                "hotkeys" => cfg.hotkeys_enabled = v == "1" || v.eq_ignore_ascii_case("true"),
+                "universal_color" => cfg.force_universal_color = v == "1" || v.eq_ignore_ascii_case("true"),
+                _ => {}
+            }
         }
     }
     cfg
@@ -149,9 +155,10 @@ pub fn load_config() -> AppConfig {
 
 pub fn save_config(cfg: &AppConfig) {
     let Some(path) = config_path() else { return };
-    let mut s = String::with_capacity(768);
+    let mut s = String::with_capacity(800);
     s.push_str("[general]\n");
-    s.push_str(&format!("hotkeys={}\n\n", if cfg.hotkeys_enabled { 1 } else { 0 }));
+    s.push_str(&format!("hotkeys={}\n", if cfg.hotkeys_enabled { 1 } else { 0 }));
+    s.push_str(&format!("universal_color={}\n\n", if cfg.force_universal_color { 1 } else { 0 }));
     for (i, p) in cfg.profiles.iter().enumerate() {
         s.push_str(&format!("[profile{}]\n", i));
         s.push_str(&format!("name={}\n", p.name));
@@ -218,7 +225,7 @@ pub fn set_autostart(enabled: bool) -> bool {
             }
         } else {
             let rc = RegDeleteValueW(hkey, val.as_ptr());
-            rc == 0 || rc == 2 // ERROR_FILE_NOT_FOUND
+            rc == 0 || rc == 2
         };
         RegCloseKey(hkey);
         ok

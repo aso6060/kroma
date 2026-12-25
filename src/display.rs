@@ -10,11 +10,18 @@ pub struct DisplayMode {
     pub hz: u32,
 }
 
+#[derive(Clone)]
+pub struct WindowsDisplay {
+    pub device_name: String, // e.g. "\\.\DISPLAY1"
+    pub friendly_name: String,
+    pub is_primary: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct DisplayModesInfo {
     pub current: Option<DisplayMode>,
+    pub fixed_output: u32, // DMDFO_DEFAULT=0, DMDFO_STRETCH=1, DMDFO_CENTER=2
     pub max_native: Option<DisplayMode>,
-    // (width, height) -> sorted refresh rates
     pub by_res: BTreeMap<(u32, u32), Vec<u32>>,
 }
 
@@ -34,7 +41,6 @@ impl DisplayModesInfo {
     pub fn current_rates(&self) -> Vec<u32> {
         if let Some(cur) = self.current {
             if let Some(rates) = self.by_res.get(&(cur.width, cur.height)) {
-                // Keep clean practical rates (dedup 59/60, 119/120 quirks cleanly)
                 return rates.clone();
             }
         }
@@ -52,6 +58,54 @@ fn device_ptr(device_name: &str) -> (Option<Vec<u16>>, *const u16) {
     }
 }
 
+/// Enumerate ALL active Windows displays (works on AMD, NVIDIA, Intel, laptops, VMs).
+pub fn enumerate_windows_displays() -> Vec<WindowsDisplay> {
+    let mut out = Vec::new();
+    unsafe {
+        for idx in 0..32u32 {
+            let mut dd: DISPLAY_DEVICEW = zeroed();
+            dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            if EnumDisplayDevicesW(ptr::null(), idx, &mut dd, 0) == 0 {
+                break;
+            }
+            if (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 {
+                continue;
+            }
+            let dev_name = from_wide(&dd.DeviceName).trim().to_string();
+            let is_primary = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+
+            // Try to fetch monitor description
+            let mut mon: DISPLAY_DEVICEW = zeroed();
+            mon.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            let wdev = to_wide(&dev_name);
+            let mon_desc = if EnumDisplayDevicesW(wdev.as_ptr(), 0, &mut mon, 0) != 0 {
+                from_wide(&mon.DeviceString).trim().to_string()
+            } else {
+                String::new()
+            };
+
+            let friendly_name = if !mon_desc.is_empty()
+                && !mon_desc.eq_ignore_ascii_case("Generic PnP Monitor")
+                && !mon_desc.eq_ignore_ascii_case("Genel PnP Monitör")
+            {
+                mon_desc
+            } else {
+                let short_num = dev_name.trim_start_matches("\\\\.\\DISPLAY");
+                format!("Ekran {}", if short_num.is_empty() { "1" } else { short_num })
+            };
+
+            out.push(WindowsDisplay {
+                device_name: dev_name,
+                friendly_name,
+                is_primary,
+            });
+        }
+    }
+    // Primary monitor first
+    out.sort_by_key(|d| (!d.is_primary, d.device_name.clone()));
+    out
+}
+
 pub fn query_display_modes(device_name: &str) -> DisplayModesInfo {
     let mut info = DisplayModesInfo::default();
     let (_hold, dev_p) = device_ptr(device_name);
@@ -65,6 +119,7 @@ pub fn query_display_modes(device_name: &str) -> DisplayModesInfo {
                 height: cur_dm.dmPelsHeight,
                 hz: cur_dm.dmDisplayFrequency,
             });
+            info.fixed_output = cur_dm.dmDisplayFixedOutput;
         }
 
         let mut map: BTreeMap<(u32, u32), BTreeSet<u32>> = BTreeMap::new();
@@ -108,7 +163,12 @@ pub fn query_display_modes(device_name: &str) -> DisplayModesInfo {
     info
 }
 
-pub fn change_display_mode(device_name: &str, mode: DisplayMode, persist: bool) -> Result<(), String> {
+pub fn change_display_mode(
+    device_name: &str,
+    mode: DisplayMode,
+    stretched: Option<bool>,
+    persist: bool,
+) -> Result<(), String> {
     let (_hold, dev_p) = device_ptr(device_name);
     unsafe {
         let mut dm: DEVMODEW = zeroed();
@@ -122,6 +182,11 @@ pub fn change_display_mode(device_name: &str, mode: DisplayMode, persist: bool) 
         dm.dmDisplayFrequency = mode.hz;
         dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
 
+        if let Some(st) = stretched {
+            dm.dmDisplayFixedOutput = if st { DMDFO_STRETCH } else { DMDFO_DEFAULT };
+            dm.dmFields |= DM_DISPLAYFIXEDOUTPUT;
+        }
+
         let flags = if persist { CDS_UPDATEREGISTRY } else { 0 };
         let rc = ChangeDisplaySettingsExW(dev_p, &mut dm, ptr::null_mut(), flags, ptr::null_mut());
         if rc == DISP_CHANGE_SUCCESSFUL {
@@ -132,12 +197,72 @@ pub fn change_display_mode(device_name: &str, mode: DisplayMode, persist: bool) 
     }
 }
 
+pub fn set_windows_fixed_output(device_name: &str, stretched: bool) -> Result<(), String> {
+    let (_hold, dev_p) = device_ptr(device_name);
+    unsafe {
+        let mut dm: DEVMODEW = zeroed();
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsExW(dev_p, ENUM_CURRENT_SETTINGS, &mut dm, 0) == 0 {
+            return Err("Ekran modu okunamadı.".into());
+        }
+        dm.dmDisplayFixedOutput = if stretched { DMDFO_STRETCH } else { DMDFO_DEFAULT };
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY | DM_DISPLAYFIXEDOUTPUT;
+        let rc = ChangeDisplaySettingsExW(dev_p, &mut dm, ptr::null_mut(), CDS_UPDATEREGISTRY, ptr::null_mut());
+        if rc == DISP_CHANGE_SUCCESSFUL {
+            Ok(())
+        } else {
+            Err(format!("Ölçekleme ayarlanamadı (kod: {}).", rc))
+        }
+    }
+}
+
+struct FindMonCtx {
+    target_device: String,
+    found: HMONITOR,
+}
+
+unsafe extern "system" fn enum_mon_proc(hmon: HMONITOR, _hdc: HDC, _rc: *mut RECT, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam as *mut FindMonCtx);
+    let mut mi: MONITORINFOEXW = zeroed();
+    mi.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+        let dev = from_wide(&mi.szDevice);
+        if dev.eq_ignore_ascii_case(&ctx.target_device) {
+            ctx.found = hmon;
+            return 0; // stop
+        }
+    }
+    1
+}
+
+fn find_hmonitor_for_device(device_name: &str) -> HMONITOR {
+    if !device_name.is_empty() {
+        let mut ctx = FindMonCtx {
+            target_device: device_name.to_string(),
+            found: ptr::null_mut(),
+        };
+        unsafe {
+            EnumDisplayMonitors(
+                ptr::null_mut(),
+                ptr::null(),
+                enum_mon_proc,
+                (&mut ctx as *mut FindMonCtx) as LPARAM,
+            );
+        }
+        if !ctx.found.is_null() {
+            return ctx.found;
+        }
+    }
+    unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+}
+
 pub struct DdcBacklight {
     handle: HANDLE,
     pub supported: bool,
     pub min: u32,
     pub max: u32,
     pub current: u32,
+    pub monitor_name: Option<String>,
 }
 
 impl DdcBacklight {
@@ -148,13 +273,17 @@ impl DdcBacklight {
             min: 0,
             max: 100,
             current: 100,
+            monitor_name: None,
         }
     }
 
-    pub fn open_and_read(&mut self) {
+    pub fn open_for_device(&mut self, device_name: &str) {
         self.close();
+        self.supported = false;
+        self.monitor_name = None;
+
         unsafe {
-            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let hmon = find_hmonitor_for_device(device_name);
             if hmon.is_null() {
                 return;
             }
@@ -168,6 +297,7 @@ impl DdcBacklight {
             }
             let mut found = false;
             for pm in &arr {
+                let desc = from_wide(&pm.szPhysicalMonitorDescription).trim().to_string();
                 let (mut mn, mut cur, mut mx) = (0, 0, 100);
                 if GetMonitorBrightness(pm.hPhysicalMonitor, &mut mn, &mut cur, &mut mx) != 0 && mx > mn {
                     self.handle = pm.hPhysicalMonitor;
@@ -175,8 +305,13 @@ impl DdcBacklight {
                     self.max = mx;
                     self.current = cur;
                     self.supported = true;
+                    if !desc.is_empty()
+                        && !desc.eq_ignore_ascii_case("Generic PnP Monitor")
+                        && !desc.eq_ignore_ascii_case("Genel PnP Monitör")
+                    {
+                        self.monitor_name = Some(desc);
+                    }
                     found = true;
-                    // Destroy any other unused handles
                     for other in &arr {
                         if other.hPhysicalMonitor != self.handle {
                             DestroyPhysicalMonitors(1, other);
@@ -191,9 +326,9 @@ impl DdcBacklight {
         }
     }
 
-    pub fn set_brightness(&mut self, value: u32) -> bool {
-        if !self.supported {
-            self.open_and_read();
+    pub fn set_brightness(&mut self, value: u32, device_name: &str) -> bool {
+        if self.handle.is_null() {
+            self.open_for_device(device_name);
         }
         if !self.supported || self.handle.is_null() {
             return false;

@@ -1,32 +1,39 @@
 # Kroma
 
-Ultra-lightweight, zero-dependency native Rust Win32 utility for controllingdisplay color, custom resolutions (such as `1280×960` / `1440×1080` 4:3 stretched), GPU scaling, DDC/CI monitor backlight, and quick profiles — without opening AMD Radeon Software.
+Ultra-lightweight, zero-dependency native Rust Win32 tray utility for **ALL Windows 10/11 PCs (NVIDIA, AMD, Intel & laptops)** — control digital vibrance, display colors, hardware monitor backlight (DDC/CI), resolution & refresh rate, 4:3 stretched scaling, and instant profiles without bloated vendor control panels.
+
+## Why Kroma?
+
+- **Works on Any GPU:** Automatically uses the best available backend on your PC:
+  - **NVIDIA (`nvapi64.dll`):** Native hardware Digital Vibrance (DVC) + Windows DWM color matrix for Brightness / Contrast / Hue / Temperature
+  - **AMD (`atiadlxx.dll`):** Full native hardware color pipeline + GPU Scaling + instant driver-level Custom Resolutions (`1280×960`, `1440×1080`, etc. with no reboot)
+  - **Intel & Universal Fallback (`Magnification.dll`):** Hardware-accelerated Windows DWM 5×5 GPU color matrix (Saturation, Brightness, Contrast, Hue, Kelvin Temperature) — works on Intel UHD/Iris/Arc, hybrid laptops, and any Windows display!
+  - One-click toggle between **Auto (Hardware)** and **Universal DWM** color mode.
+- **Ultra-Low Footprint:** Single **~260 KB** native executable, **~0.5 MB RAM** and **0% CPU** while minimized to the system tray (100% OS event-driven Win32 loop — no Electron, no WebView, no background polling).
 
 ## Features
 
-- **Ultra-Low Footprint:** Single ~250 KB native executable, **~0.44 MB RAM** and **0% CPU** while minimized to the system tray (100% Win32 event-driven, no Electron/WebView/polling).
-- **AMD Hardware Color Controls (`atiadlxx.dll`):**
-  - Saturation / Vibrance (`0–200`, quick presets `100 / 130 / 155 / 180 / 200`)
-  - Brightness (`-100 .. +100`)
-  - Contrast (`0–200`)
-  - Hue (`-30° .. +30°`)
-  - Color Temperature (`4000K–10000K`) + 1-click Night Mode (`4800K`)
-  - Double-click any slider to reset it to default.
-- **Physical Monitor Backlight (`dxva2.dll` DDC/CI):** Direct hardware brightness control (`0–100%`) for DDC/CI-capable monitors.
-- **Resolution, Refresh Rate & Custom Resolutions:**
-  - Quick resolution switching + refresh rate selector.
-  - **Automatic Custom Resolutions (no reboot / no admin needed):** Creates non-standard resolutions like `1280×960` or `1440×1080` (or any custom `W×H@Hz`) directly in the AMD driver via `ADL_Display_ModeTimingOverride_Set` with automatic CVT-RB / CVT timing calculation, plus custom resolution listing & deletion.
-  - **12-second Safety Auto-Revert:** Automatically restores the previous working mode if you don't confirm.
-- **AMD GPU Scaling & 4:3 Stretched:** Toggle GPU Scaling and switch between **Full Panel (Stretched)** and **Preserve Aspect Ratio** with one click.
-- **Profiles, Global Hotkeys & System Tray:**
-  - 4 editable profiles (`Desktop`, `Gaming 4:3 Stretched`, `Vibrant FPS`, `Night / Eye Care`) saved in `%APPDATA%\Kroma\config.ini`.
-  - Global hotkeys `Ctrl+Alt+1..4` (OS kernel `RegisterHotKey`, zero idle CPU).
-  - Minimizes cleanly to the bottom-right system tray with quick context menu and optional Windows autostart (`--tray`).
+### 1. Color (`Renk`)
+- **Saturation / Vibrance** (`0–200`, quick presets `100 / 130 / 155 / 180 / 200`)
+- **Brightness** (`-100 .. +100`), **Contrast** (`0–200`), **Hue** (`-30° .. +30°`)
+- **Color Temperature** (`4000K–10000K`) + 1-click **Night Mode** (`4800K`)
+- **Physical Monitor Backlight (DDC/CI via `dxva2.dll`):** Direct hardware LED brightness (`0–100%`) for supported monitors
+- Double-click any slider to reset it to default, or click **Reset All**.
 
-## Requirements
+### 2. Display & Resolution (`Ekran`)
+- **Quick Resolution & Refresh Rate Switcher:** Instant switching across standard & 4:3 resolutions (`1920×1080`, `1680×1050`, `1600×900`, `1440×1080`, `1280×1024`, `1280×960`, `1280×720`, `1024×768`) + full list of all Windows modes & Hz rates.
+- **12-Second Safety Auto-Revert:** Automatically restores your previous resolution if you don't click **Keep**.
+- **Scaling Mode:** 1-click **Full Panel (4:3 Stretched)** vs **Preserve Aspect Ratio** via Windows WDDM `DM_DISPLAYFIXEDOUTPUT` (and native AMD GPU Scaling when available).
+- **Custom Resolutions:** Instant creation & deletion of custom resolutions (`W×H@Hz` with automatic CVT-RB timing) on AMD drivers; universal mode switching on all GPUs.
 
-- Windows 10 / 11 (64-bit)
-- AMD Radeon graphics driver (`atiadlxx.dll` in `System32`)
+### 3. Profiles, Hotkeys & System Tray (`Profiller`)
+- **4 Customizable Profiles:** `Desktop (Normal)`, `Gaming 4:3 Stretched`, `Vibrant FPS`, `Night / Eye Care` saved in `%APPDATA%\Kroma\config.ini`.
+- **Global Hotkeys (`Ctrl+Alt+1..4`):** Switch profiles anytime — even in-game or minimized to tray — with **0% idle CPU** (`RegisterHotKey`).
+- **Minimize to System Tray:** Minimizing (`_`) or pressing `Esc` hides Kroma to the bottom-right notification area with a full right-click menu and optional Windows autostart (`--tray`).
+
+## Download
+
+Get the latest prebuilt **`Kroma.exe`** from [Releases](https://github.com/aso6060/kroma/releases).
 
 ## Build from Source
 
