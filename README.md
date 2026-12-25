@@ -1,6 +1,6 @@
 # Kroma
 
-Ultra-lightweight, zero-dependency native Rust Win32 utility for controlling **AMD Radeon** display color, custom resolutions (such as `1280×960` / `1440×1080` 4:3 stretched), GPU scaling, DDC/CI monitor backlight, and quick profiles — without opening AMD Radeon Software.
+Ultra-lightweight, zero-dependency native Rust Win32 utility for controllingdisplay color, custom resolutions (such as `1280×960` / `1440×1080` 4:3 stretched), GPU scaling, DDC/CI monitor backlight, and quick profiles — without opening AMD Radeon Software.
 
 ## Features
 
