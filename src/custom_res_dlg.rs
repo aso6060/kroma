@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
 
-const DLG_CLASS: &str = "DoygunlukCustomResDlg";
+const DLG_CLASS: &str = "KromaCustomResDlg";
 const ID_EDIT_W: usize = 201;
 const ID_EDIT_H: usize = 202;
 const ID_EDIT_HZ: usize = 203;

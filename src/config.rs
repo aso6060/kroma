@@ -93,7 +93,7 @@ impl Default for AppConfig {
 
 fn config_path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")?;
-    let dir = PathBuf::from(base).join("Doygunluk");
+    let dir = PathBuf::from(base).join("Kroma");
     let _ = fs::create_dir_all(&dir);
     Some(dir.join("config.ini"))
 }
@@ -175,7 +175,7 @@ pub fn save_config(cfg: &AppConfig) {
 }
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_VALUE: &str = "DoygunlukAyar";
+const RUN_VALUE: &str = "Kroma";
 
 pub fn is_autostart_enabled() -> bool {
     unsafe {

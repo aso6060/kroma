@@ -1,10 +1,10 @@
 [package]
-name = "doygunluk"
+name = "kroma"
 version = "1.0.0"
 edition = "2021"
 
 [[bin]]
-name = "Doygunluk"
+name = "Kroma"
 path = "src/main.rs"
 
 [profile.release]

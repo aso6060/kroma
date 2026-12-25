@@ -1,4 +1,4 @@
-# Doygunluk & Ekran (AMD Radeon Display Utility)
+# Kroma
 
 Ultra-lightweight, zero-dependency native Rust Win32 utility for controlling **AMD Radeon** display color, custom resolutions (such as `1280×960` / `1440×1080` 4:3 stretched), GPU scaling, DDC/CI monitor backlight, and quick profiles — without opening AMD Radeon Software.
 
@@ -19,7 +19,7 @@ Ultra-lightweight, zero-dependency native Rust Win32 utility for controlling **A
   - **12-second Safety Auto-Revert:** Automatically restores the previous working mode if you don't confirm.
 - **AMD GPU Scaling & 4:3 Stretched:** Toggle GPU Scaling and switch between **Full Panel (Stretched)** and **Preserve Aspect Ratio** with one click.
 - **Profiles, Global Hotkeys & System Tray:**
-  - 4 editable profiles (`Desktop`, `Gaming 4:3 Stretched`, `Vibrant FPS`, `Night / Eye Care`) saved in `%APPDATA%\Doygunluk\config.ini`.
+  - 4 editable profiles (`Desktop`, `Gaming 4:3 Stretched`, `Vibrant FPS`, `Night / Eye Care`) saved in `%APPDATA%\Kroma\config.ini`.
   - Global hotkeys `Ctrl+Alt+1..4` (OS kernel `RegisterHotKey`, zero idle CPU).
   - Minimizes cleanly to the bottom-right system tray with quick context menu and optional Windows autostart (`--tray`).
 
@@ -36,7 +36,7 @@ Requires Rust (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, and Win
 cargo build --release
 ```
 
-Output binary: `target\release\Doygunluk.exe`
+Output binary: `target\release\Kroma.exe`
 
 ## License
 

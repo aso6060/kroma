@@ -16,8 +16,8 @@ use std::ptr;
 use std::time::Instant;
 use win32::*;
 
-const CLASS_NAME: &str = "DoygunlukAyarRustWnd";
-const MUTEX_NAME: &str = "Local\\DoygunlukAyarRustV2";
+const CLASS_NAME: &str = "KromaRustWnd";
+const MUTEX_NAME: &str = "Local\\KromaAppV1";
 
 const WM_TRAY: u32 = WM_USER + 1;
 const WM_SHOW_EXISTING: u32 = WM_USER + 2;
@@ -987,9 +987,9 @@ impl AppState {
             .map(|m| format!("{}x{}@{}Hz", m.width, m.height, m.hz))
             .unwrap_or_default();
         if let Some(d) = self.primary_display() {
-            format!("Doygunluk {} · {} ({})", d.saturation.current, mode_s, d.name)
+            format!("Kroma · Doyg {} · {} ({})", d.saturation.current, mode_s, d.name)
         } else {
-            "Doygunluk & Ekran".into()
+            "Kroma".into()
         }
     }
 
@@ -2332,7 +2332,7 @@ fn main() {
         let x = ((scr_w - win_w) / 2).max(0);
         let y = ((scr_h - win_h) / 2).max(0);
 
-        let wtitle = to_wide("Doygunluk & Ekran");
+        let wtitle = to_wide("Kroma");
         let hwnd = CreateWindowExW(
             ex_style,
             wclass.as_ptr(),
